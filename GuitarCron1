@@ -1,0 +1,139 @@
+import os
+import re
+import json
+import time
+import requests
+from twilio.rest import Client
+
+# ==============================
+# CONFIGURATION
+# ==============================
+
+# Target page to monitor (replace with your own)
+URL = "TARGET_PAGE"
+
+# File to store the last known price
+DATA_FILE = "/home/pi/price_watch.json"
+
+# File to store last alert timestamp (prevents spam)
+ALERT_FILE = "/home/pi/last_alert.txt"
+
+# Twilio credentials (replace with your own values)
+ACCOUNT_SID = "ACCOUNT_SID"
+AUTH_TOKEN = "AUTH_TOKEN"
+FROM_NUMBER = "FROM_NUMBER"
+TO_NUMBER = "TO_NUMBER"
+
+# Cooldown period between alerts (seconds)
+# 86400 = 24 hours
+ALERT_COOLDOWN = 86400
+
+# Basic browser header so the request looks normal
+HEADERS = {
+    "User-Agent": "Mozilla/5.0"
+}
+
+# Initialise Twilio client
+client = Client(ACCOUNT_SID, AUTH_TOKEN)
+
+# ==============================
+# FUNCTIONS
+# ==============================
+
+def fetch_page():
+    """Fetch the HTML content of the target page"""
+    response = requests.get(URL, headers=HEADERS, timeout=20)
+    response.raise_for_status()  # Fail if request is not successful
+    return response.text
+
+
+def extract_price(html):
+    """Extract price from HTML using regex"""
+    # Looks for something like £123.45
+    match = re.search(r"£\s*([0-9,]+\.\d{2})", html)
+    if match:
+        return f"£{match.group(1)}"
+    raise ValueError("Price not found")
+
+
+def price_to_float(price):
+    """Convert '£123.45' → 123.45 for comparison"""
+    return float(price.replace("£", "").replace(",", "").strip())
+
+
+def load_last_price():
+    """Load the previously stored price from file"""
+    if not os.path.exists(DATA_FILE):
+        return None
+    with open(DATA_FILE, "r") as f:
+        return json.load(f).get("price")
+
+
+def save_price(price):
+    """Save current price to file"""
+    with open(DATA_FILE, "w") as f:
+        json.dump({"price": price}, f)
+
+
+def can_send_alert():
+    """Check if enough time has passed since last alert"""
+    if not os.path.exists(ALERT_FILE):
+        return True
+
+    with open(ALERT_FILE, "r") as f:
+        last = float(f.read())
+
+    # Only allow alert if cooldown period has passed
+    return (time.time() - last) > ALERT_COOLDOWN
+
+
+def mark_alert_sent():
+    """Record the time an alert was sent"""
+    with open(ALERT_FILE, "w") as f:
+        f.write(str(time.time()))
+
+
+def send_sms(message):
+    """Send SMS using Twilio"""
+    client.messages.create(
+        body=message,
+        from_=FROM_NUMBER,
+        to=TO_NUMBER
+    )
+
+# ==============================
+# MAIN LOGIC
+# ==============================
+
+def main():
+    # Log current timestamp (useful for cron debugging)
+    print(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    # Fetch and parse page
+    html = fetch_page()
+    current_price = extract_price(html)
+    last_price = load_last_price()
+
+    # Output for logging
+    print(f"Last price: {last_price}")
+    print(f"Current price: {current_price}")
+
+    # First run - just store price, no alert
+    if last_price is None:
+        save_price(current_price)
+        return
+
+    # Only alert if price has dropped
+    if price_to_float(current_price) < price_to_float(last_price):
+
+        if can_send_alert():
+            message = f"Price dropped: {last_price} -> {current_price}"
+            send_sms(message)
+            mark_alert_sent()
+
+    # Always update stored price
+    save_price(current_price)
+
+
+if __name__ == "__main__":
+    main()
